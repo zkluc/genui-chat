@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { GenuiConfigProvider, GenuiRenderer } from '@opentiny/genui-sdk-vue';
-import { TrBubbleList, TrBubbleProvider, TrSender } from '@opentiny/tiny-robot';
-import { AIClient } from '@opentiny/tiny-robot-kit';
+import {
+  TrBubbleList,
+  TrBubbleProvider,
+  TrSender,
+  type BubbleContentRendererMatch,
+  type BubbleContentRendererProps,
+} from '@opentiny/tiny-robot';
+import { AIClient, type AIAdapterError, type ChatCompletionStreamResponse, type ChatMessage } from '@opentiny/tiny-robot-kit';
 import '@opentiny/tiny-robot/dist/style.css';
 import { h, ref, } from 'vue';
 import { clearSchema, CustomModelProvider, getLatestSchema } from './CustomModelProvider';
 
-// const API_URL = 'https://apihub.agnes-ai.com/v1/chat/completions';
-// const API_KEY = 'sk-xztKzIy0yCTjHEBWS4n0PebLqAFbE5CKQabKPPL7lrxve30K';
-// const MODEL = 'agnes-2.0-flash';
-const API_URL = 'https://api.moonshot.cn/v1/chat/completions';
-const API_KEY = 'sk-zgO7Inru44Qs6aGRnJLHAAh8iTxZlRfUEU78Ki6WZB93Sd3E';
-const MODEL = 'kimi-k2.5';
+const API_URL = import.meta.env.VITE_API_URL;
+const API_KEY = import.meta.env.VITE_API_KEY;
+const MODEL = import.meta.env.VITE_MODEL;
 
 const client = new AIClient({
   provider: 'custom',
@@ -21,10 +24,29 @@ const client = new AIClient({
 type Role = 'user' | 'assistant' | 'system' | string;
 
 type TextContent = { type: 'text'; text: string };
-type GenuiSchemaContent = { type: 'genui-schema'; schema: string | Record<string, any>; generating?: boolean };
-type ContentItem = TextContent | GenuiSchemaContent | string;
+type GenuiSchemaContent = { type: 'genui-schema'; schema: string | Record<string, unknown>; generating?: boolean };
+type ContentItem = TextContent | GenuiSchemaContent;
 
 type Message = { role: Role; content: string | ContentItem[] };
+
+const toApiMessage = (m: Message): ChatMessage => ({
+  role: m.role,
+  content:
+    typeof m.content === 'string'
+      ? m.content
+      : (() => {
+          const text = m.content
+            .filter((i): i is TextContent => typeof i !== 'string' && i.type === 'text')
+            .map((i) => i.text)
+            .join('\n');
+          if (text) return text;
+          const schema = m.content
+            .filter((i): i is GenuiSchemaContent => typeof i !== 'string' && i.type === 'genui-schema')
+            .map((i) => '```json\n' + i.schema + '\n```')
+            .join('\n');
+          return schema || '(UI component generated)';
+        })(),
+});
 
 const messages = ref<Message[]>([]);
 const inputMessage = ref('');
@@ -43,34 +65,25 @@ const sendMessage = async (messageContent: string) => {
   try {
     await client.chatStream(
       {
-        messages: messages.value,
+        messages: messages.value.map(toApiMessage),
         options: { stream: true, signal: abortController.signal },
       },
       {
-        onData: (data: any) => {
+        onData: (data: ChatCompletionStreamResponse) => {
           const lastMsg = messages.value[messages.value.length - 1];
+          const text = data.choices?.[0]?.delta?.content ?? '';
+          const schema = getLatestSchema();
+          const items: ContentItem[] = [];
+          if (text) items.push({ type: 'text', text });
+          if (schema) items.push({ type: 'genui-schema', schema, generating: isProcessing.value });
+          const content = items.length > 0 ? items : text;
           if (lastMsg?.role === 'assistant') {
-            // Build content array with text + schema
-            const text = typeof data.content === 'string' ? data.content : '';
-            const schema = getLatestSchema();
-            const items: any[] = [];
-            if (text) items.push({ type: 'text', text });
-            if (schema) items.push({ type: 'genui-schema', schema, generating: isProcessing.value });
-            lastMsg.content = items.length > 0 ? items : text;
-            lastMsg.role = 'assistant';
+            lastMsg.content = content;
           } else {
-            const text = typeof data.content === 'string' ? data.content : '';
-            const schema = getLatestSchema();
-            const items: any[] = [];
-            if (text) items.push({ type: 'text', text });
-            if (schema) items.push({ type: 'genui-schema', schema, generating: isProcessing.value });
-            messages.value.push({
-              role: 'assistant',
-              content: items.length > 0 ? items : text,
-            });
+            messages.value.push({ role: 'assistant', content });
           }
         },
-        onError: (error: any) => console.error('Stream error:', error),
+        onError: (error: AIAdapterError) => console.error('Stream error:', error),
         onDone: () => { isProcessing.value = false; },
       },
     );
@@ -87,25 +100,34 @@ const abortRequest = () => {
   isProcessing.value = false;
 };
 
-const contentRendererMatches = [
+const contentRendererMatches: BubbleContentRendererMatch[] = [
   {
-    find: (_msg: any, content: any) => {
+    find: (_message, content) => {
       return content?.type === 'genui-schema';
     },
-    renderer: (props: any) => {
-      const contentItem = props.message?.content?.[props.contentIndex];
-      const schemaStr = contentItem?.schema || '';
-      let schemaObj;
+    renderer: (props: BubbleContentRendererProps) => {
+      const contentItem = props.message.content?.[props.contentIndex];
+      if (!contentItem || typeof contentItem === 'string') return null;
+      const schemaStr = String(contentItem.schema ?? '');
+      let schemaObj: string | Record<string, unknown> = schemaStr;
       try { schemaObj = JSON.parse(schemaStr); } catch { schemaObj = schemaStr; }
-      if (schemaObj && typeof schemaObj === 'object' && !schemaObj.state) {
+      if (schemaObj && typeof schemaObj === 'object' && !('state' in schemaObj)) {
         schemaObj.state = {};
       }
+      const customActions: Record<string, { execute: (params: any, context: any) => void }> = {
+        continueChat: {
+          execute: (params: { message: string }) => {
+            sendMessage(params.message);
+          },
+        },
+      };
       try {
         return h('div', { style: 'padding:8px 0' },
           h(GenuiRenderer, {
             content: schemaObj,
             generating: false,
             isJsonComplete: true,
+            customActions,
           })
         );
       } catch (e) {

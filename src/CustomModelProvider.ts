@@ -1,9 +1,10 @@
 import {
   BaseModelProvider,
   type ChatCompletionRequest,
-  type ChatCompletionStreamResponse,
+  type ChatCompletionResponse,
+  ErrorType,
+  type StreamHandler,
 } from '@opentiny/tiny-robot-kit';
-import { reactive } from 'vue';
 
 let latestSchema = '';
 
@@ -27,17 +28,13 @@ export class CustomModelProvider extends BaseModelProvider {
     this.model = model;
   }
 
-  async chat(request: ChatCompletionRequest) {
+  async chat(_request: ChatCompletionRequest): Promise<ChatCompletionResponse> {
     throw new Error('Not implemented');
   }
 
   async chatStream(
     request: ChatCompletionRequest,
-    handler: {
-      onData: (data: ChatCompletionStreamResponse) => void;
-      onDone: (finishReason?: string) => void;
-      onError: (error: any) => void;
-    },
+    handler: StreamHandler,
   ) {
     const { onDone, onData, onError } = handler;
 
@@ -98,7 +95,7 @@ For other components:
 
 ## Event Handling (onClick etc.)
 
-Use JSFunction with callAction to handle button clicks:
+Use JSFunction with callAction to handle button clicks. CRITICAL: the value MUST contain "=>" to be recognized as a function:
 {
   "componentName": "TinyButton",
   "props": {
@@ -106,7 +103,7 @@ Use JSFunction with callAction to handle button clicks:
     "type": "primary",
     "onClick": {
       "type": "JSFunction",
-      "value": "callAction('continueChat', { message: '预订信息：姓名=' + state.name + ', 电话=' + state.phone + ', 日期=' + state.date + ', 人数=' + state.guests })"
+      "value": "() => callAction('continueChat', { message: '预订信息：姓名=' + state.name + ', 电话=' + state.phone + ', 日期=' + state.date + ', 人数=' + state.guests })"
     }
   }
 }
@@ -141,7 +138,7 @@ TinyCard > TinyForm > TinyFormItem > TinyInput
 
 ## CORRECT (output this):
 \`\`\`json
-{"componentName":"Page","state":{"name":"","phone":"","date":"","guests":1},"children":[{"componentName":"TinyCard","props":{"title":"餐厅预订"},"children":[{"componentName":"TinyForm","children":[{"componentName":"TinyFormItem","props":{"label":"姓名"},"children":[{"componentName":"TinyInput","props":{"placeholder":"请输入姓名","modelValue":{"type":"JSExpression","value":"state.name","model":true}}}]},{"componentName":"TinyFormItem","props":{"label":"电话"},"children":[{"componentName":"TinyInput","props":{"placeholder":"请输入电话","modelValue":{"type":"JSExpression","value":"state.phone","model":true}}}]},{"componentName":"TinyFormItem","props":{"label":"日期"},"children":[{"componentName":"TinyInput","props":{"placeholder":"请输入日期 (如: 2024-01-15)","modelValue":{"type":"JSExpression","value":"state.date","model":true}}}]},{"componentName":"TinyFormItem","props":{"label":"人数"},"children":[{"componentName":"TinyNumeric","props":{"modelValue":{"type":"JSExpression","value":"state.guests","model":true}}}]}]},{"componentName":"TinyButton","props":{"text":"提交预订","type":"primary","onClick":{"type":"JSFunction","value":"callAction('continueChat', { message: '预订信息：姓名=' + state.name + ', 电话=' + state.phone + ', 日期=' + state.date + ', 人数=' + state.guests })"}}}]}]}
+{"componentName":"Page","state":{"name":"","phone":"","date":"","guests":1},"children":[{"componentName":"TinyCard","props":{"title":"餐厅预订"},"children":[{"componentName":"TinyForm","children":[{"componentName":"TinyFormItem","props":{"label":"姓名"},"children":[{"componentName":"TinyInput","props":{"placeholder":"请输入姓名","modelValue":{"type":"JSExpression","value":"state.name","model":true}}}]},{"componentName":"TinyFormItem","props":{"label":"电话"},"children":[{"componentName":"TinyInput","props":{"placeholder":"请输入电话","modelValue":{"type":"JSExpression","value":"state.phone","model":true}}}]},{"componentName":"TinyFormItem","props":{"label":"日期"},"children":[{"componentName":"TinyInput","props":{"placeholder":"请输入日期 (如: 2024-01-15)","modelValue":{"type":"JSExpression","value":"state.date","model":true}}}]},{"componentName":"TinyFormItem","props":{"label":"人数"},"children":[{"componentName":"TinyNumeric","props":{"modelValue":{"type":"JSExpression","value":"state.guests","model":true}}}]}]},{"componentName":"TinyButton","props":{"text":"提交预订","type":"primary","onClick":{"type":"JSFunction","value":"() => callAction('continueChat', { message: '预订信息：姓名=' + state.name + ', 电话=' + state.phone + ', 日期=' + state.date + ', 人数=' + state.guests })"}}}]}]}
 \`\`\`
 
 Always wrap in \`\`\`json ... \`\`\`. TinyFormItem MUST be inside TinyForm. Never use type="date" on TinyInput.`
@@ -158,7 +155,11 @@ Always wrap in \`\`\`json ... \`\`\`. TinyFormItem MUST be inside TinyForm. Neve
         throw new Error(`HTTP error! status: ${response.status}`);
       }
     } catch (error) {
-      onError(error);
+      onError({
+        type: ErrorType.UNKNOWN_ERROR,
+        message: error instanceof Error ? error.message : String(error),
+        originalError: error instanceof Error ? error : { message: String(error) },
+      });
       return;
     }
 
@@ -166,12 +167,6 @@ Always wrap in \`\`\`json ... \`\`\`. TinyFormItem MUST be inside TinyForm. Neve
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let allContent = '';
-
-    const chatMessage = reactive<any>({
-      role: 'assistant',
-      content: '',
-    });
-    onData(chatMessage as any);
 
     const extractSchema = () => {
       for (const marker of ['```schemaJson', '```json', '```JSON']) {
@@ -206,8 +201,19 @@ Always wrap in \`\`\`json ... \`\`\`. TinyFormItem MUST be inside TinyForm. Neve
         displayText = [before, after].filter(Boolean).join('\n\n');
         break;
       }
-      chatMessage.content = displayText;
-      onData(chatMessage as any);
+      onData({
+        id: 'chatcmpl-custom-genui',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model: this.model,
+        choices: [
+          {
+            index: 0,
+            delta: { role: 'assistant', content: displayText },
+            finish_reason: null,
+          },
+        ],
+      });
     };
 
     while (true) {
@@ -240,7 +246,7 @@ Always wrap in \`\`\`json ... \`\`\`. TinyFormItem MUST be inside TinyForm. Neve
               allContent += content;
               emit();
             }
-          } catch (e) {
+          } catch {
             // skip
           }
         }
